@@ -39,12 +39,40 @@
 
 ---
 
-## 2. Deliverables & Artifacts in v11.30
+## 2. Verification & Audit Summary
+
+### A. Playwright E2E Verification (1,409 Cash Book Rows)
+- **Web (`index_supabase.html`) & Offline/APK (`index_offline.html`):** `0` page/syntax errors.
+- **Poisoned `localStorage` Reprint Test (`#328`):** Ignored stale cache (`Koshy T. T. / ₹2,000`) and printed `Breakfast Expenses / Sannas 1/11/26 / ₹9,000.00` (2 A5 cards).
+- **Batch Range Print (`4100–4102`):** Excluded `Vr405`, grouped multi-line `#4100`, generated 4 cards (2 docs × 2 copies).
+- **`CD` Cash Deposit (`#405`, ₹60,000 Cash):** Pushed & synced both `Vr405` (Bank Receipt) and `#405` (Cash Payment), incremented Voucher # once (`405` → `406`), left Receipt # unchanged.
+- **Cash Book Render Benchmark (1,409 rows):** **19–20 ms cold render**, **5 ms cached page turn**.
+
+### B. Cash Book Audit Findings (`St_Gregorios_Church_Backup_2026-12-16.json`, 1,775 rows)
+- **Zero live database changes** and **zero numerical edits** made anywhere.
+- **Voucher `#328` (`id: 1199`):** Verified clean (`2026-11-02 | Breakfast Expenses | RP-16.08 | Sannas 1/11/26 | Cash ₹9,000`).
+- **Receipt/Payment code swaps:** `0` found.
+- **Historical `CD` items flagged for manual review (untouched):**
+  - Rows `1695`/`1696` (`2026-12-08`, ₹56,500): Payment Voucher `#399` paired with mirror receipt `Vr400` (caused by the old double-increment bug — fixed going forward).
+  - Row `46` (`2026-04-27`, `L: 47`, Cash ₹25,000): Cash deposit description with blank `N` code and no `Vr47` Bank-Receipt mirror.
+- **Live DB confirmation:** `#405` (Cash Payment ₹60,000) and `#Vr405` (Bank Receipt ₹60,000) on `17-12-2026` are both present and paired properly.
+
+---
+
+## 3. Drive Cleanup Summary (2026-12-21)
+- Freed **8.48 GB** on `C:` (`380.12 GB` → `388.60 GB` free) by removing 6 obsolete top-level duplicate folders (`anti_gravity`, `anti_gravity_backup`, `anti_gravity_trial`, `final working version-9`, `Backups`, `GitHub_Deployment`), 6 old backup ZIPs/installer, 63 superseded APKs (`v9.2`–`v11.29`), and temporary `dist/`, `scratch/`, `__pycache__/`.
+- Kept `anti_gravity_v9.2` (`889 MB` incl. `.git`, keystore, `android-app/`, `data_export/`, `deployment_files/`), the 3 latest `v11.30` APKs, `cpanel_update_v11.30.zip`, `Receipts/`, `Individual_Member_PDF_Statements/`, and all `.xlsm`/`.xlsx` accounting files.
+- *Reminder:* Do not run `git add -A` unless intentionally removing old APKs from Git tracking.
+
+---
+
+## 4. Deliverables & Deployment Status in v11.30
 
 | Target Platform / Location | File Name / Deliverable | Status & Verification |
 | :--- | :--- | :--- |
-| **Android APK (Full)** | `St_Gregorios_Church_Accounting_v11.30.apk` | `versionCode 93`, `versionName 11.30` (includes `jszip.min.js`) |
-| **Android APK (Fresh)** | `St_Gregorios_Church_Accounting_Fresh_v11.30.apk` | `versionCode 93`, `versionName 11.30` (clean empty dataset) |
-| **cPanel Deployment** | `deployment_files/cpanel/` + `cpanel_update_v11.30.zip` | Ready for 1-click upload |
-| **GitHub Pages Live Site** | `https://sajubeml.github.io/church-app/` | Pushed to `church-app` remote |
-| **Desktop Executable** | `St_Gregorios_Church_Accounting.exe` | Rebuilt and verified |
+| **GitHub Commit & Tag** | `4ac8310` (`v11.30`) | Pushed to both `origin` (`Church_account`) and `church-app` |
+| **GitHub Pages Live Site** | `https://sajubeml.github.io/church-app/` | **LIVE on v11.30** (Actions deploy succeeded) |
+| **Android APK (Full)** | `St_Gregorios_Church_Accounting_v11.30.apk` / `St_Gregorios_Church_Accounting.apk` | `versionCode 93`, `versionName 11.30` (9.27 MB, includes `jszip.min.js`) |
+| **Android APK (Fresh)** | `St_Gregorios_Church_Accounting_Fresh_v11.30.apk` | `versionCode 93`, `versionName 11.30` (9.18 MB, empty dataset) |
+| **cPanel 1-Click Update** | `cpanel_update_v11.30.zip` | Packaged (1005.7 KB) — upload/extract to `orthodoxchurchmysore.in/accounting/` |
+| **Desktop Executable** | `St_Gregorios_Church_Accounting.exe` | Rebuilt and verified (13.00 KB) |

@@ -1,15 +1,27 @@
 # St. Gregorios Orthodox Syrian Church Accounting Portal
-## Master Handover Document — Current Version: v11.29
+## Master Handover Document — Current Version: v11.30
 
 **Church:** St. Gregorios Orthodox Syrian Church & Pilgrim Centre, Mysuru  
-**Workspace Root:** `C:\CASHBOOK_APP`  
-**Current Active Version:** **v11.29** (Android `versionCode 92` / Web / Cloud / Offline PC)  
-**Date of Release:** November 10, 2026  
+**Workspace Root:** `C:\saju_old pc\Church_App\anti_gravity_v9.2`  
+**Current Active Version:** **v11.30** (Android `versionCode 93` / Web / Cloud / Offline PC)  
+**Date of Release:** December 21, 2026  
+**Git Commit:** `4ac8310` (Tag: `v11.30`)  
 **Git Remote Origin:** `https://github.com/sajubeml/Church_account.git` (Main Codebase Backup)  
 **Git Remote Church-App:** `https://github.com/sajubeml/church-app.git` (GitHub Pages Live Site)  
-**Live GitHub Pages Site:** `https://sajubeml.github.io/church-app/`  
-**Live cPanel Web URL:** `https://orthodoxchurchmysore.in/accounting/`  
-**Fallback Git Tag:** `v11.28` (Allows 100% instant restoration if needed: `git checkout v11.28`)  
+**Live GitHub Pages Site:** `https://sajubeml.github.io/church-app/` (Verified LIVE on `v11.30`)  
+**Live cPanel Web URL:** `https://orthodoxchurchmysore.in/accounting/` (Upload `cpanel_update_v11.30.zip`)  
+**Fallback Git Tag:** `v11.29` (Instant restoration: `git checkout v11.29`)  
+
+---
+
+## 0. Release Highlights (v11.30) — Reprint Fix, Batch Range Print/ZIP, CD Contra Sync & Major Speedup
+
+- **Fixed Mobile Reprint Mismatch:** `reprintTxnDocument()` now always rebuilds directly from `state.cashbook` (never stale `localStorage["CHURCH_SAVED_RECEIPTS"]`), strictly matching column `B` (`RECEIPT`) or `L` (`PAYMENT`), with `escapeHtml()` escaping and accurate Payment Voucher headers.
+- **Batch / Range Receipt & Voucher Printing + ZIP Export:** Added **🖨️ Batch / Range Print** bar in **Admin → Transactions Manager** (`printDocRange()` & `downloadDocRangeZip()`), supporting multi-line grouping, `Vr...` mirror exclusion for Receipts, clean inter-doc A5 page breaks, and offline Android ZIP export via `JSZip` + `AndroidBridge.shareBase64File`.
+- **Fixed Cash Deposit (`CD`) Auto-Contra Sync:** Enter `CD` as a **Payment Voucher (Cash)**. Fixed double `currentVoucherNo++` increment and now syncs **both** the Payment row (`P`) and the `Vr<No>` Bank-Receipt mirror (`I`) to Supabase & Android SQLite.
+- **Major Cash Book Speedup (19–20 ms cold / 5 ms cached page turn on 1,409 rows):** Cached `getAllAccountHeads()` with O(1) lookup map, direct property fast-path in `getColVal()`, removed duplicate startup `renderAllViews(true)`, parallelized cloud startup with instant `localStorage` paint, single-pass subscription remarks index, cached sorted Cash Book pagination, and batched `tbody.innerHTML`.
+- **Verified Zero Data Changes & Audit:** Zero live Supabase edits; `0` code swaps in `2026-12-16` backup; Voucher `#328` confirmed clean (`₹9,000` Breakfast Expenses). Full details in [HANDOVER_v11.30.md](HANDOVER_v11.30.md).
+- **Drive Cleanup:** Freed **8.48 GB** on `C:` by deleting obsolete duplicate folders, old backup ZIPs, 63 old APKs, and temp folders while keeping all active `v11.30` deliverables, `.git`, keystore, receipts, and Excel files.
 
 ---
 
