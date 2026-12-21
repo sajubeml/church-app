@@ -861,6 +861,19 @@ function attemptLogin() {
               Total Cash Book Entries: <span id="lblTotalTxnsCount">0</span>
             </div>
           </div>
+          <!-- BATCH / RANGE RECEIPT & VOUCHER PRINTING BAR (v11.30) -->
+          <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:8px 12px; margin-bottom:1rem;">
+            <span style="font-size:0.85rem; font-weight:700; color:var(--primary-color);">🖨️ Batch / Range Print:</span>
+            <select id="rangeDocType" class="form-control" style="width:155px; padding:5px 8px; font-size:0.85rem;">
+              <option value="RECEIPT">📥 Receipts</option>
+              <option value="PAYMENT">📤 Vouchers</option>
+            </select>
+            <input type="number" id="rangeDocFrom" class="form-control" placeholder="From #" min="1" style="width:110px; padding:5px 8px; font-size:0.85rem;">
+            <span style="font-size:0.85rem; color:#64748b; font-weight:600;">to</span>
+            <input type="number" id="rangeDocTo" class="form-control" placeholder="To #" min="1" style="width:110px; padding:5px 8px; font-size:0.85rem;">
+            <button type="button" class="btn btn-primary" style="padding:6px 12px; font-size:0.82rem;" onclick="printDocRange()">🖨️ Print Range</button>
+            <button type="button" id="btnRangeZip" class="btn btn-outline" style="padding:6px 12px; font-size:0.82rem; border-color:#0284c7; color:#0284c7; font-weight:700;" onclick="downloadDocRangeZip()">📦 Download ZIP</button>
+          </div>
           <div class="table-container" style="max-height: 70vh; overflow: auto; position: relative;">
             <table class="data-table" id="tblAdminTxns">
               <thead>
@@ -1351,6 +1364,6 @@ function attemptLogin() {
     <script src="jszip.min.js"></script>
     <script src="bulk_pdf.js?v=11.7.2"></script>
     <script src="logo_data.js?v=11.27"></script>
-    <script src="app_supabase.js?v=11.29"></script>
+    <script src="app_supabase.js?v=11.30"></script>
 </body>
 </html>

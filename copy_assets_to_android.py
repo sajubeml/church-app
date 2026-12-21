@@ -17,7 +17,9 @@ files_to_copy = [
     ("church_logo.jpg", "church_logo.jpg"),
     ("signature.png", "signature.png"),
     ("logo_data.js", "logo_data.js"),
-    ("html2pdf.bundle.min.js", "html2pdf.bundle.min.js")
+    ("html2pdf.bundle.min.js", "html2pdf.bundle.min.js"),
+    ("jszip.min.js", "jszip.min.js"),
+    ("bulk_pdf.js", "bulk_pdf.js")
 ]
 
 for src_name, dest_name in files_to_copy:

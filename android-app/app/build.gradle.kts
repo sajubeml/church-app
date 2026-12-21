@@ -11,8 +11,8 @@ android {
         applicationId = "com.stgregorios.churchaccounting"
         minSdk = 24
         targetSdk = 36
-        versionCode = 92
-        versionName = "11.29"
+        versionCode = 93
+        versionName = "11.30"
         resValue("string", "app_name", "St Gregorios Church Accounting")
     }
 

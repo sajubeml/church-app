@@ -628,6 +628,10 @@ body {
     page-break-after: avoid !important;
     break-after: avoid !important;
   }
+  .dual-receipt-container:not(:last-child) .receipt-card:last-child {
+    page-break-after: always !important;
+    break-after: page !important;
+  }
 
   /* Receipt Dynamic Density Scaling for Multi-Item Receipts on A5 Paper */
   .receipt-card.dense-medium {

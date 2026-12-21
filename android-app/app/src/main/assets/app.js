@@ -41,12 +41,26 @@ window.nextIndivPage = function () { indivPage++; renderIndividualLedgers(); };
 window.prevIndivPage = function () { if (indivPage > 1) { indivPage--; renderIndividualLedgers(); } };
 
 // Helper to extract column value regardless of cell key format ("B" or "B2" or "B3" or "AA4")
+// Fast path checks direct property match first to avoid regex scanning on every cell
 function getColVal(rowObj, colLetter) {
   if (!rowObj) return "";
+  if (rowObj[colLetter] !== undefined && rowObj[colLetter] !== null) {
+    return String(rowObj[colLetter]).trim();
+  }
   const targetCol = String(colLetter).toUpperCase().replace(/[^A-Z]/g, '');
   if (!targetCol) return "";
-  const targetKey = Object.keys(rowObj).find(k => k.toUpperCase().replace(/[^A-Z]/g, '') === targetCol);
-  return (targetKey && rowObj[targetKey] !== undefined && rowObj[targetKey] !== null) ? String(rowObj[targetKey]).trim() : "";
+  if (rowObj[targetCol] !== undefined && rowObj[targetCol] !== null) {
+    return String(rowObj[targetCol]).trim();
+  }
+  const keys = Object.keys(rowObj);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k.toUpperCase().replace(/[^A-Z]/g, '') === targetCol) {
+      const v = rowObj[k];
+      return (v !== undefined && v !== null) ? String(v).trim() : "";
+    }
+  }
+  return "";
 }
 
 // Helper to set column value matching exact cell key format (e.g. "E" -> "E5" or "AM" -> "AM5")
@@ -195,7 +209,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupFormEventListeners();
   setupCashbookViewListeners();
   setupIndividualViewListeners();
-  setTimeout(() => renderAllViews(true), 40);
+  setTimeout(() => renderAllViews(false), 40);
 });
 
 function verifyLicenseGuard() {
@@ -621,18 +635,51 @@ function escapeJsString(str) {
   return String(str).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
 }
 
+// Fast cache invalidation helpers (v11.30 performance optimization)
+window._headsCacheVer = 0;
+window._headsCacheMap = {};
+window._cbCacheVer = 0;
+window._cbRenderCache = null;
+
+function invalidateAccountHeadsCache() {
+  window._headsCacheVer = (window._headsCacheVer || 0) + 1;
+  window._headsCacheMap = {};
+}
+
+function invalidateCashbookViewCache() {
+  window._cbCacheVer = (window._cbCacheVer || 0) + 1;
+  window._cbRenderCache = null;
+}
+
 function getNormalizedAccountHeadTitle(code, defaultHead) {
   if (!code) return defaultHead || "";
   const normCode = String(code).trim().replace(/^RP-\s*/i, 'RP-').replace(/\s+/g, '').toUpperCase();
   const allHeads = getAllAccountHeads("ALL");
-  const found = allHeads.find(h => h.code && h.code.trim().replace(/^RP-\s*/i, 'RP-').replace(/\s+/g, '').toUpperCase() === normCode);
-  return found ? found.name : (defaultHead || "");
+  if (window._headsNormLookup && window._headsNormLookupVer === window._headsCacheVer) {
+    const hit = window._headsNormLookup.get(normCode);
+    return hit !== undefined ? hit : (defaultHead || "");
+  }
+  const map = new Map();
+  for (let i = 0; i < allHeads.length; i++) {
+    const h = allHeads[i];
+    if (h && h.code) {
+      const k = h.code.trim().replace(/^RP-\s*/i, 'RP-').replace(/\s+/g, '').toUpperCase();
+      if (!map.has(k)) map.set(k, h.name);
+    }
+  }
+  window._headsNormLookup = map;
+  window._headsNormLookupVer = window._headsCacheVer;
+  return map.has(normCode) ? map.get(normCode) : (defaultHead || "");
 }
 
 // ----------------------------------------------------
 // EXTRACT ALL ACCOUNT HEADS WITH RP CODES FROM BUDGET
 // ----------------------------------------------------
 function getAllAccountHeads(type = "ALL") {
+  const headsCacheKey = `${type}|${window._headsCacheVer || 0}|${state.cashbook ? state.cashbook.length : 0}|${state.customAccountHeads ? state.customAccountHeads.length : 0}|${state.deletedAccountHeads ? state.deletedAccountHeads.length : 0}|${state.codes ? state.codes.length : 0}|${state.trialBalance ? state.trialBalance.length : 0}|${state.budget ? state.budget.length : 0}`;
+  if (window._headsCacheMap && window._headsCacheMap[headsCacheKey]) {
+    return window._headsCacheMap[headsCacheKey];
+  }
   const headsMap = new Map(); // codeKey -> { code, name, category, source }
 
   function addHead(rawCode, rawName, category, source, override = false) {
@@ -1365,12 +1412,15 @@ function getAllAccountHeads(type = "ALL") {
   });
 
   const paymentMasterCodes = MASTER_PAYMENT_HEADS.filter(h => h.code).map(h => h.code.toUpperCase().replace(/\s+/g, ''));
+  let finalResult = result;
   if (type === "RECEIPT") {
-    return result.filter(h => h.category === "RECEIPT" && (!h.code || !paymentMasterCodes.includes(h.code.toUpperCase().replace(/\s+/g, ''))));
+    finalResult = result.filter(h => h.category === "RECEIPT" && (!h.code || !paymentMasterCodes.includes(h.code.toUpperCase().replace(/\s+/g, ''))));
   } else if (type === "PAYMENT") {
-    return result.filter(h => h.category === "PAYMENT");
+    finalResult = result.filter(h => h.category === "PAYMENT");
   }
-  return result;
+  if (!window._headsCacheMap) window._headsCacheMap = {};
+  window._headsCacheMap[headsCacheKey] = finalResult;
+  return finalResult;
 }
 
 function calculateNextNumbers() {
@@ -1961,6 +2011,11 @@ function commitCartToLedgers() {
     if (customNmName) memberName = customNmName;
   }
 
+  const syncEntries = [];
+  let hasContraVoucher = false;
+  let hasRegularReceipt = false;
+  let hasRegularPayment = false;
+
   // 1. Commit each cart item to state.cashbook
   state.cart.forEach(item => {
     const isCash = item.paymentType === "Cash";
@@ -1973,11 +2028,11 @@ function commitCartToLedgers() {
 
       const rRow = {
         "A": dateStr,
-        "B": `Vr${vNoStr}`, // Reflects Voucher No on Receipt side (e.g. Vr166), does NOT consume a Receipt No
+        "B": `Vr${vNoStr}`,
         "C": regNo,
         "D": memberName,
         "E": item.particulars || "Excess Cash Deposited to Bank",
-        "F": "CD", // Code CD for internal Contra transfers
+        "F": "CD",
         "G": item.details || "cash deposited in bank",
         "H": "",
         "I": amtStr
@@ -1986,14 +2041,32 @@ function commitCartToLedgers() {
         "K": dateStr,
         "L": vNoStr,
         "M": item.particulars || "Excess Cash Deposited to Bank",
-        "N": "CD", // Code CD for internal Contra transfers
+        "N": "CD",
         "O": item.details || "cash deposited in bank",
         "P": amtStr,
         "Q": ""
       };
       state.cashbook.push(rRow);
       state.cashbook.push(pRow);
-      state.currentVoucherNo++;
+      syncEntries.push({
+        row: rRow,
+        isReceipt: true,
+        payload: {
+          date: dateStr, receipt_no: rRow.B, reg_no: regNo, name_of_hof: memberName,
+          receipt_acct_head: rRow.E, receipt_code: "CD", receipt_details: rRow.G,
+          receipt_cash: 0, receipt_bank: item.amount
+        }
+      });
+      syncEntries.push({
+        row: pRow,
+        isReceipt: false,
+        payload: {
+          payment_date: dateStr, payment_voucher_no: vNoStr,
+          payment_acct_head: pRow.M, payment_code: "CD", payment_details: pRow.O,
+          payment_cash: item.amount, payment_bank: 0
+        }
+      });
+      hasContraVoucher = true;
       return;
     }
 
@@ -2010,6 +2083,7 @@ function commitCartToLedgers() {
         "H": isCash ? amtStr : "",
         "I": isCash ? "" : amtStr
       };
+      hasRegularReceipt = true;
     } else {
       newRow = {
         "K": dateStr,
@@ -2020,8 +2094,22 @@ function commitCartToLedgers() {
         "P": isCash ? amtStr : "",
         "Q": isCash ? "" : amtStr
       };
+      hasRegularPayment = true;
     }
     state.cashbook.push(newRow);
+    syncEntries.push({
+      row: newRow,
+      isReceipt,
+      payload: isReceipt ? {
+        date: dateStr, receipt_no: docNo, reg_no: regNo, name_of_hof: memberName,
+        receipt_acct_head: item.particulars, receipt_code: item.code, receipt_details: item.details,
+        receipt_cash: isCash ? item.amount : 0, receipt_bank: isCash ? 0 : item.amount
+      } : {
+        payment_date: dateStr, payment_voucher_no: docNo,
+        payment_acct_head: item.particulars, payment_code: item.code, payment_details: item.details,
+        payment_cash: isCash ? item.amount : 0, payment_bank: isCash ? 0 : item.amount
+      }
+    });
 
     // 2. Commit member receipt to state.individual using setColVal
     if (isReceipt && regNo && state.individual.length > 0) {
@@ -2039,25 +2127,33 @@ function commitCartToLedgers() {
     }
   });
 
-  // 3. Increment Sequence Numbers & Update Inputs
+  // 3. Increment Sequence Numbers ONCE per document (prevents skipping Voucher # on CD entries)
   try {
     const docStr = docNo ? String(docNo) : "";
     const parsedDocNo = parseInt(docStr.replace(/\D/g, ''));
-    if (isReceipt) {
+    if (hasRegularReceipt) {
       if (!isNaN(parsedDocNo) && parsedDocNo !== state.currentReceiptNo) {
         state.currentReceiptNo = parsedDocNo;
       }
       state.currentReceiptNo++;
-    } else {
-      if (!isNaN(parsedDocNo) && parsedDocNo !== state.currentVoucherNo) {
-        state.currentVoucherNo = parsedDocNo;
+    }
+    if (hasRegularPayment || hasContraVoucher) {
+      if (!isReceipt && hasContraVoucher && !isNaN(parsedDocNo)) {
+        state.currentVoucherNo = parsedDocNo + 1;
+      } else if (!isReceipt && !isNaN(parsedDocNo) && parsedDocNo !== state.currentVoucherNo) {
+        state.currentVoucherNo = parsedDocNo + 1;
+      } else {
+        state.currentVoucherNo++;
       }
-      state.currentVoucherNo++;
     }
   } catch (e) {
     console.error("Error updating sequence:", e);
-    if (isReceipt) state.currentReceiptNo++; else state.currentVoucherNo++;
+    if (hasRegularReceipt) state.currentReceiptNo++;
+    if (hasRegularPayment || hasContraVoucher) state.currentVoucherNo++;
   }
+
+  invalidateAccountHeadsCache();
+  invalidateCashbookViewCache();
 
   // 4. Save updated Cash Book, Member Ledgers to LocalStorage and Backend API
   localStorage.setItem("CHURCH_CASHBOOK", JSON.stringify(state.cashbook));
@@ -2068,59 +2164,18 @@ function commitCartToLedgers() {
 
   // Post to SQLite Backend or Android Native Bridge
   if (window.AndroidBridge) {
-    state.cart.forEach(item => {
-      const isCash = item.paymentType === "Cash";
-      const payload = isReceipt ? {
-        date: dateStr, receipt_no: docNo, reg_no: regNo, name_of_hof: memberName,
-        receipt_acct_head: item.particulars, receipt_code: item.code, receipt_details: item.details,
-        receipt_cash: isCash ? item.amount : 0, receipt_bank: isCash ? 0 : item.amount
-      } : {
-        payment_date: dateStr, payment_voucher_no: docNo,
-        payment_acct_head: item.particulars, payment_code: item.code, payment_details: item.details,
-        payment_cash: isCash ? item.amount : 0, payment_bank: isCash ? 0 : item.amount
-      };
-      window.AndroidBridge.saveTransaction(JSON.stringify(payload), isReceipt);
+    syncEntries.forEach(entry => {
+      window.AndroidBridge.saveTransaction(JSON.stringify(entry.payload), entry.isReceipt);
     });
     console.log("Saved to Native Android SQLite!");
   } else if (window.location.protocol !== 'file:') {
-    const cartItems = [...state.cart];
     setTimeout(() => {
-      Promise.all(cartItems.map(item => {
-        const isCash = item.paymentType === "Cash";
-        const payload = isReceipt ? {
-          date: dateStr, receipt_no: docNo, reg_no: regNo, name_of_hof: memberName,
-          receipt_acct_head: item.particulars, receipt_code: item.code, receipt_details: item.details,
-          receipt_cash: isCash ? item.amount : 0, receipt_bank: isCash ? 0 : item.amount
-        } : {
-          payment_date: dateStr, payment_voucher_no: docNo,
-          payment_acct_head: item.particulars, payment_code: item.code, payment_details: item.details,
-          payment_cash: isCash ? item.amount : 0, payment_bank: isCash ? 0 : item.amount
-        };
-
-        const newRow = {
-          A: dateStr,
-          B: isReceipt ? docNo : "",
-          C: isReceipt ? regNo : "",
-          D: isReceipt ? memberName : "",
-          E: isReceipt ? item.particulars : "",
-          F: isReceipt ? item.code : "",
-          G: isReceipt ? item.details : "",
-          H: isReceipt && isCash ? item.amount : "",
-          I: isReceipt && !isCash ? item.amount : "",
-          K: !isReceipt ? dateStr : "",
-          L: !isReceipt ? docNo : "",
-          M: !isReceipt ? item.particulars : "",
-          N: !isReceipt ? item.code : "",
-          O: !isReceipt ? item.details : "",
-          P: !isReceipt && isCash ? item.amount : "",
-          Q: !isReceipt && !isCash ? item.amount : ""
-        };
-
+      Promise.all(syncEntries.map(entry => {
         return fetch('./api.php?_t=' + Date.now(), {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'save_transaction', row: newRow })
+          body: JSON.stringify({ action: 'save_transaction', row: entry.row })
         });
       })).then((responses) => {
         let allOk = true;
@@ -2410,6 +2465,7 @@ function showReceiptModal() {
     modalArea.innerHTML = receiptContent;
     modalArea.dataset.prefix = prefix;
     modalArea.dataset.docno = docNo;
+    modalArea.dataset.rangeTitle = "";
   }
   document.getElementById("receiptModal").classList.add("active");
   const printBtn = document.getElementById("btnPrint");
@@ -2692,6 +2748,9 @@ function getActiveViewPrintTitle() {
   const receiptModal = document.getElementById("receiptModal");
   if (receiptModal && receiptModal.classList.contains("active")) {
     const modalArea = document.getElementById("receiptModalArea");
+    if (modalArea?.dataset?.rangeTitle) {
+      return getCleanPrintTitle(modalArea.dataset.rangeTitle);
+    }
     const prefix = modalArea?.dataset?.prefix || (document.getElementById("optDocReceipt")?.checked ? "Receipt" : "Voucher");
     const rawDocNo = modalArea?.dataset?.docno || document.getElementById("txtVoucherNo")?.value || "";
     const docNo = rawDocNo.replace(/#/g, "").trim();
@@ -2733,16 +2792,19 @@ window.addEventListener("afterprint", function () {
 
 function printReceiptModal() {
   const modalArea = document.getElementById("receiptModalArea");
+  const rangeTitle = modalArea?.dataset?.rangeTitle || "";
   const prefix = modalArea?.dataset?.prefix || (document.getElementById("optDocReceipt")?.checked ? "Receipt" : "Voucher");
   const rawDocNo = modalArea?.dataset?.docno || document.getElementById("txtVoucherNo")?.value || "";
   const docNo = rawDocNo.replace(/#/g, "").trim();
-  const pdfTitle = getCleanPrintTitle(docNo ? `${prefix}_${docNo}` : `${prefix}_Document`);
+  const pdfTitle = rangeTitle ? getCleanPrintTitle(rangeTitle) : getCleanPrintTitle(docNo ? `${prefix}_${docNo}` : `${prefix}_Document`);
 
-  // 1. Ensure all ledger views are updated live
-  setTimeout(() => renderAllViews(), 40);
+  // 1. Ensure all ledger views are updated live (single docs only to avoid extra reflow during range print)
+  if (!rangeTitle) {
+    setTimeout(() => renderAllViews(), 40);
+  }
 
-  // 2. Save print file copy into local Receipts/ folder & localStorage
-  if (modalArea && docNo) {
+  // 2. Save print file copy into local Receipts/ folder & localStorage (single docs only)
+  if (!rangeTitle && modalArea && docNo) {
     saveReceiptPrintCopy(docNo, prefix, modalArea.innerHTML);
   }
 
@@ -2801,6 +2863,10 @@ function printReceiptModal() {
           .receipt-card:last-child {
             page-break-after: avoid !important;
             break-after: avoid !important;
+          }
+          .dual-receipt-container:not(:last-child) .receipt-card:last-child {
+            page-break-after: always !important;
+            break-after: page !important;
           }
           .receipt-card.dense-medium { padding: 3.5mm 5.5mm !important; }
           .receipt-card.dense-compact { padding: 3mm 5mm !important; }
@@ -3037,6 +3103,7 @@ async function saveReceiptPrintCopy(docNo, prefix, htmlContent, callback) {
 // 6. RENDER ALL DATA VIEWS (Optimized with Lazy Tab Rendering)
 // ----------------------------------------------------
 function renderAllViews(forceAll = false) {
+  invalidateCashbookViewCache();
   if (forceAll) {
     renderCashbook();
     renderIndividualLedgers();
@@ -3088,17 +3155,24 @@ function renderCashbook() {
   const tbody = document.getElementById("cashbookTbody");
   const tfoot = document.getElementById("cashbookTfoot");
   if (!tbody) return;
-  tbody.innerHTML = "";
-  if (tfoot) tfoot.innerHTML = "";
+  const isAsc = state.sortCashbookAsc;
+  const col = state.sortCashbookCol;
+  const cbCacheKey = `${window._cbCacheVer || 0}|${state.cashbook ? state.cashbook.length : 0}|${col}|${isAsc}|${window._headsCacheVer || 0}`;
 
-  const receiptRows = [];
-  const paymentRows = [];
+  let receiptRows, paymentRows, totalCashR, totalBankR, totalCashP, totalBankP, openingCash, openingBank;
 
-  let totalCashR = 0, totalBankR = 0, totalCashP = 0, totalBankP = 0;
-  let openingCash = 0;
-  let openingBank = 0;
+  if (window._cbRenderCache && window._cbRenderCache.key === cbCacheKey) {
+    ({ receiptRows, paymentRows, totalCashR, totalBankR, totalCashP, totalBankP, openingCash, openingBank } = window._cbRenderCache);
+  } else {
+    receiptRows = [];
+    paymentRows = [];
+    totalCashR = 0; totalBankR = 0; totalCashP = 0; totalBankP = 0;
+    openingCash = 0; openingBank = 0;
 
-  state.cashbook.forEach(row => {
+    getNormalizedAccountHeadTitle("RP-3.82", "");
+    const _headsLookup = window._headsNormLookup || new Map();
+
+    state.cashbook.forEach(row => {
     const dtRaw = getColVal(row, "A");
     const payDtRaw = getColVal(row, "K");
     const recNo = getColVal(row, "B");
@@ -3138,14 +3212,14 @@ function renderCashbook() {
 
     let finalReceiptHead = head;
     if (!isOpening && code) {
-      const normHead = getNormalizedAccountHeadTitle(code, head);
-      if (normHead) finalReceiptHead = normHead;
+      const nc = String(code).trim().replace(/^RP-\s*/i, 'RP-').replace(/\s+/g, '').toUpperCase();
+      finalReceiptHead = _headsLookup.get(nc) || head;
     }
 
     let finalPaymentHead = payHead;
     if (payCode) {
-      const normPayHead = getNormalizedAccountHeadTitle(payCode, payHead);
-      if (normPayHead) finalPaymentHead = normPayHead;
+      const np = String(payCode).trim().replace(/^RP-\s*/i, 'RP-').replace(/\s+/g, '').toUpperCase();
+      finalPaymentHead = _headsLookup.get(np) || payHead;
     }
 
     // Valid receipt entry condition: MUST be opening balance, OR have valid amount (> 0)
@@ -3204,9 +3278,7 @@ function renderCashbook() {
     }
   });
 
-  // Sort receiptRows and paymentRows based on active Cash Book sort selection (Ultra-fast direct key comparison)
-  const isAsc = state.sortCashbookAsc;
-  const col = state.sortCashbookCol;
+  // Sort receiptRows and paymentRows based on active Cash Book sort selection (cached for instant paging)
 
   const getPropR = (col) => {
     if (col === "date" || col === "paydate") return "dateKey";
@@ -3250,6 +3322,9 @@ function renderCashbook() {
     return isAsc ? (a.voucherNoKey - b.voucherNoKey) : (b.voucherNoKey - a.voucherNoKey);
   });
 
+    window._cbRenderCache = { key: cbCacheKey, receiptRows, paymentRows, totalCashR, totalBankR, totalCashP, totalBankP, openingCash, openingBank };
+  }
+
   const hasOpening = receiptRows.length > 0 && receiptRows[0].isOpening;
   const maxRows = Math.max(receiptRows.length, paymentRows.length + (hasOpening ? 1 : 0));
 
@@ -3262,6 +3337,7 @@ function renderCashbook() {
   const lbl = document.getElementById("cbPageLabel");
   if (lbl) lbl.textContent = `Page ${cbPage} of ${totalPages} (${maxRows} total rows)`;
 
+  const rowsHtmlParts = [];
   for (let i = startIdx; i < endIdx; i++) {
     const rec = receiptRows[i] || {};
 
@@ -3275,10 +3351,7 @@ function renderCashbook() {
       pay = paymentRows[i] || {};
     }
 
-    const tr = document.createElement("tr");
-    if (rec.isOpening) tr.style.background = "#f0fdf4";
-
-    tr.innerHTML = `
+    rowsHtmlParts.push(`<tr${rec.isOpening ? ' style="background:#f0fdf4;"' : ''}>
       <td style="white-space:nowrap;"><strong>${rec.displayDate || ''}</strong></td>
       <td style="white-space:nowrap;"><strong>${rec.recNo ? '#' + rec.recNo : ''}</strong></td>
       <td>${rec.regNo || ''}</td>
@@ -3295,9 +3368,9 @@ function renderCashbook() {
       <td style="font-size:0.8rem; color:#475569; max-width:180px; overflow:hidden; text-overflow:ellipsis;" title="${pay.payDetails || ''}">${pay.payDetails || ''}</td>
       <td class="text-right" style="min-width:110px; font-weight:600;">${formatCurrency(pay.cashP)}</td>
       <td class="text-right" style="min-width:125px; font-weight:600;">${formatCurrency(pay.bankP)}</td>
-    `;
-    tbody.appendChild(tr);
+    </tr>`);
   }
+  tbody.innerHTML = rowsHtmlParts.join("");
 
   // Derived Closing Balances
   const closingCash = openingCash + totalCashR - totalCashP;
@@ -3715,6 +3788,23 @@ function renderIndividualLedgers() {
     });
   }
 
+  const _subRemarksMap = new Map();
+  if (state.cashbook && state.cashbook.length) {
+    for (let i = 0; i < state.cashbook.length; i++) {
+      const cb = state.cashbook[i];
+      const cbReg = String(cb["C"] || "").trim();
+      if (!cbReg) continue;
+      const code = String(cb["F"] || "").trim().toUpperCase();
+      if (code.includes("3.82") || code.includes("3.83")) {
+        const rem = String(cb["G"] || "").trim();
+        if (rem) {
+          if (_subRemarksMap.has(cbReg)) _subRemarksMap.get(cbReg).push(rem);
+          else _subRemarksMap.set(cbReg, [rem]);
+        }
+      }
+    }
+  }
+
   const memberData = memberRows.map((row, idx) => {
     const sl = getColVal(row, "A");
     const regNo = getColVal(row, "B");
@@ -3733,7 +3823,8 @@ function renderIndividualLedgers() {
     for (let k in colValues) grandNum += colValues[k];
     const grandVal = grandNum.toLocaleString('en-IN');
 
-    const cashbookRemark = getLatestSubscriptionRemark(regNo);
+    const _remArr = _subRemarksMap.get(String(regNo || "").trim());
+    const cashbookRemark = _remArr ? _remArr.join(" ; ") : "";
     const combinedRemarks = [rawSubUpto, cashbookRemark].filter(Boolean).join(" ; ");
     let subUpto = getCleanSubUptoLive(combinedRemarks, (colValues["E"] || 0) > 0);
 
@@ -5965,55 +6056,15 @@ function renderAdminTxnsTable() {
   if (lblTotal) lblTotal.textContent = txnsList.length;
 }
 
-function reprintTxnDocument(type, docNo, index) {
+function buildDualReceiptCardHtml(type, cleanDocNo, matchingRows) {
   const isReceipt = type === "RECEIPT";
-  const prefix = isReceipt ? "Receipt" : "Voucher";
-  const cleanDocNo = (docNo || "").replace(/#/g, "").trim();
-  const pdfTitle = getCleanPrintTitle(cleanDocNo ? `${prefix}_${cleanDocNo}` : `${prefix}_Document`);
-  const key1 = `${prefix}_${cleanDocNo}`;
-  const key2 = `${prefix}_#${cleanDocNo}`;
-  const modalArea = document.getElementById("receiptModalArea");
-
-  if (modalArea) {
-    modalArea.dataset.prefix = prefix;
-    modalArea.dataset.docno = cleanDocNo;
-  }
-
-  try {
-    const savedMap = JSON.parse(localStorage.getItem("CHURCH_SAVED_RECEIPTS") || "{}");
-    const htmlContent = savedMap[key1] || savedMap[key2] || savedMap[`${prefix}_${docNo}`] || savedMap[`${prefix}_#${docNo}`];
-
-    if (htmlContent) {
-      if (modalArea) modalArea.innerHTML = htmlContent;
-      document.getElementById("receiptModal").classList.add("active");
-  const printBtn = document.getElementById("btnPrint");
-  if (printBtn) printBtn.disabled = false;
-      document.title = pdfTitle;
-      return;
-    }
-  } catch (e) { }
-
-  // Fallback: Construct dual side-by-side cards from cashbook row data
-  let matchingRows = [];
-  if (cleanDocNo) {
-    matchingRows = (state.cashbook || []).filter(r => {
-      const rDocNo = String(getColVal(r, isReceipt ? "B" : "L") || "").replace(/#/g, "").trim();
-      return rDocNo === cleanDocNo;
-    });
-  }
-  if (!matchingRows.length && index !== undefined && state.cashbook && state.cashbook[index]) {
-    matchingRows = [state.cashbook[index]];
-  }
-
-  if (!matchingRows.length) {
-    alert("Transaction details not found!");
-    return;
-  }
-
   const firstRow = matchingRows[0];
   const dateStr = formatExcelDate(isReceipt ? getColVal(firstRow, "A") : getColVal(firstRow, "K"));
   const regNo = isReceipt ? getColVal(firstRow, "C") : "";
-  const memberName = isReceipt ? (getColVal(firstRow, "D") || "General Member") : (getColVal(firstRow, "O") || "General Payment");
+  const rawMemberName = isReceipt ? (getColVal(firstRow, "D") || "General Member") : (getColVal(firstRow, "O") || "General Payment");
+  const safeDocNo = escapeHtml(cleanDocNo || '-');
+  const safeRegNo = escapeHtml(regNo || 'N/A');
+  const safeMemberName = escapeHtml(rawMemberName);
 
   // Detect payment mode from cashbook: H = cash amount, I = bank amount (for receipts); P/Q for payments
   let reprintPayMode = "CASH";
@@ -6034,13 +6085,16 @@ function reprintTxnDocument(type, docNo, index) {
     details: isReceipt ? getColVal(r, "G") : getColVal(r, "O")
   })));
   const modeRowHtml = `<tr><td><strong>Mode:</strong> <span style="display:inline-block; padding:1px 6px; font-size:${density.metaFontSize}px; font-weight:bold; border-radius:3px; background:#e2e8f0; color:#0f172a; border:1px solid #cbd5e1;">${reprintPayMode}</span></td><td style="text-align:right;"></td></tr>`;
+  const partyMetaRowHtml = isReceipt
+    ? `<tr><td><strong>Register No:</strong> ${safeRegNo}</td><td style="text-align:right;"><strong>Member:</strong> <strong>${safeMemberName}</strong></td></tr>`
+    : `<tr><td><strong>Type:</strong> Payment Voucher</td><td style="text-align:right;"><strong>Paid To / Ref:</strong> <strong>${safeMemberName}</strong></td></tr>`;
 
   matchingRows.forEach((r, itemIdx) => {
     const head = isReceipt ? getColVal(r, "E") : getColVal(r, "M");
     const code = isReceipt ? getColVal(r, "F") : getColVal(r, "N");
     const details = isReceipt ? getColVal(r, "G") : getColVal(r, "O");
     const detailsText = details ? String(details).trim() : "";
-    const detailsHtml = detailsText ? `<span class="receipt-item-details" style="display:inline; font-size:${density.detailsFontSize}px; color:#475569; font-style:italic; font-weight:normal; margin-left:4px;">&mdash; <em>${detailsText}</em></span>` : "";
+    const detailsHtml = detailsText ? `<span class="receipt-item-details" style="display:inline; font-size:${density.detailsFontSize}px; color:#475569; font-style:italic; font-weight:normal; margin-left:4px;">&mdash; <em>${escapeHtml(detailsText)}</em></span>` : "";
     const cashAmt = parseFloat(String(isReceipt ? getColVal(r, "H") : getColVal(r, "P")).replace(/,/g, '')) || 0;
     const bankAmt = parseFloat(String(isReceipt ? getColVal(r, "I") : getColVal(r, "Q")).replace(/,/g, '')) || 0;
     const itemTotal = cashAmt + bankAmt;
@@ -6050,7 +6104,7 @@ function reprintTxnDocument(type, docNo, index) {
       <tr>
         <td style="text-align:center; vertical-align:top; padding:${density.tablePadding}; border:1px solid #cbd5e1; white-space:nowrap; line-height:1.25; font-weight:bold;">${itemIdx + 1}</td>
         <td style="padding:${density.tablePadding}; border:1px solid #cbd5e1; vertical-align:top; line-height:1.25;">
-          <div style="font-weight:700; color:#0f172a; word-wrap:break-word;">${head} ${code ? '<span style="font-weight:600; color:#475569;">(' + code + ')</span>' : ''}${detailsHtml}</div>
+          <div style="font-weight:700; color:#0f172a; word-wrap:break-word;">${escapeHtml(head)} ${code ? '<span style="font-weight:600; color:#475569;">(' + escapeHtml(code) + ')</span>' : ''}${detailsHtml}</div>
         </td>
         <td style="text-align:right; vertical-align:top; padding:${density.tablePadding}; font-weight:700; border:1px solid #cbd5e1; white-space:nowrap; line-height:1.25;">₹ ${itemTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
       </tr>
@@ -6061,93 +6115,252 @@ function reprintTxnDocument(type, docNo, index) {
   const docTitle = isReceipt ? "RECEIPT" : "PAYMENT VOUCHER";
   const numLabel = isReceipt ? "Receipt No" : "Voucher No";
   const formattedDateStr = formatDateDDMMYYYY(dateStr);
+  const logoSrc = (typeof window !== 'undefined' && window.CHURCH_LOGO_BASE64) ? window.CHURCH_LOGO_BASE64 : 'church_logo.png';
+  const sigSrc = (typeof window !== 'undefined' && window.CHURCH_SIGNATURE_BASE64) ? window.CHURCH_SIGNATURE_BASE64 : 'signature.png';
 
-  const cardHtml = `
+  const makeCopy = (badgeText, badgeBg, titleSuffix) => `
+      <div class="receipt-card ${density.densityClass}" style="border:2px solid #1e293b; border-radius:8px; padding:${density.cardPadding}; background:#fff; position:relative; box-sizing:border-box; display:flex; flex-direction:column; justify-content:space-between; height:182mm; overflow:hidden;">
+        <span style="position:absolute; right:10px; top:10px; background:${badgeBg}; color:#fff; font-size:${density.footerFontSize}px; font-weight:bold; padding:2px 7px; border-radius:4px;">${badgeText}</span>
+        <div style="text-align:center; border-bottom:2px solid #1e293b; padding-bottom:${density.headerPaddingBottom}px; margin-bottom:${density.headerMarginBottom}px;">
+          <img src="${logoSrc}" alt="Church Logo" class="receipt-church-logo" style="height:${density.logoSize}px; width:${density.logoSize}px; border-radius:50%; border:1.5px solid #1e293b; margin-bottom:2px; object-fit:contain; background:#fff;">
+          <h3 class="receipt-title-church" style="margin:0; font-size:${density.titleSize}px; color:#0f172a; font-weight:800; text-transform:uppercase; line-height:1.15;">ST. GREGORIOS ORTHODOX SYRIAN CHURCH &amp; PILGRIM CENTRE</h3>
+          <p class="receipt-subtitle" style="margin:1px 0; font-size:${density.subtitleSize}px; color:#475569; line-height:1.15;">Government House Road, Nazarbad, Mysuru, Karnataka 570 010 | ESTD : 1954</p>
+          <p class="receipt-doc-title" style="font-weight:bold; font-size:${density.docTitleSize}px; color:#1e293b; margin-top:1px;">${docTitle}${titleSuffix}</p>
+        </div>
+        <table class="receipt-meta-table" style="width:100%; font-size:${density.metaFontSize}px; margin-bottom:${density.metaMarginBottom}px;">
+          <tr><td><strong>${numLabel}:</strong> #${safeDocNo}</td><td style="text-align:right;"><strong>Date:</strong> ${formattedDateStr}</td></tr>
+          ${partyMetaRowHtml}
+          ${modeRowHtml}
+        </table>
+        <table class="receipt-items-table" style="width:100%; border-collapse:collapse; font-size:${density.tableFontSize}px; margin-bottom:${density.metaMarginBottom}px;">
+          <thead>
+            <tr style="background:#f8fafc;"><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:center;">#</th><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:left;">Particulars</th><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:right;">Amount</th></tr>
+          </thead>
+          <tbody>
+            ${itemsRowsHtml}
+          </tbody>
+        </table>
+        <div class="receipt-total-bar" style="display:flex; flex-direction:row; justify-content:space-between; align-items:flex-end; background:#f1f5f9; padding:${density.totalBarPadding}; border-radius:4px; margin-top:2px; width:100%; box-sizing:border-box; flex-wrap:nowrap;">
+          <div class="total-words" style="font-size:${density.wordsFontSize}px; font-weight:normal; font-style:italic; color:#475569; max-width:65%; text-align:left; word-wrap:break-word; line-height:1.15;">(${totalWords})</div>
+          <div class="total-amount" style="font-size:${density.totalFontSize}px; font-weight:900; color:#0f172a; text-align:right; white-space:nowrap;">Total: &#x20b9; ${grandTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
+        </div>
+        <div style="flex:1; min-height:4px;"></div>
+        <div class="receipt-sign-block" style="display:flex; justify-content:flex-end; font-size:${density.sigFontSize}px; font-weight:bold; color:#1e293b; margin-top:2px;">
+          <div style="text-align:center; min-width:${density.sigWidth}px;">
+            <img src="${sigSrc}" class="receipt-signature-img" alt="Signature" style="height:${density.sigHeight}px; max-width:${density.sigWidth}px; object-fit:contain; display:block; margin:0 auto 2px auto;">
+            <div style="border-top:1px solid #1e293b; padding-top:1px;">Vicar / Trustee</div>
+          </div>
+        </div>
+        <div class="receipt-footer-note" style="text-align:center; font-size:${density.footerFontSize}px; color:#475569; border-top:1px dashed #cbd5e1; padding-top:${density.footerPaddingTop}px; margin-top:${density.footerMarginTop}px; font-weight:600; font-style:italic;">
+          &#x2713; Computer Generated Document &mdash; Digitally Signed &amp; Authenticated
+        </div>
+      </div>`;
+
+  return `
     <div class="dual-receipt-container" style="display:flex; flex-direction:column; gap:0; width:100%; margin:0; padding:0;">
       <!-- ORIGINAL -->
-      <div class="receipt-card ${density.densityClass}" style="border:2px solid #1e293b; border-radius:8px; padding:${density.cardPadding}; background:#fff; position:relative; box-sizing:border-box; display:flex; flex-direction:column; justify-content:space-between; height:182mm; overflow:hidden;">
-        <span style="position:absolute; right:10px; top:10px; background:#10b981; color:#fff; font-size:${density.footerFontSize}px; font-weight:bold; padding:2px 7px; border-radius:4px;">ORIGINAL</span>
-        <div style="text-align:center; border-bottom:2px solid #1e293b; padding-bottom:${density.headerPaddingBottom}px; margin-bottom:${density.headerMarginBottom}px;">
-          <img src="church_logo.png" alt="Church Logo" class="receipt-church-logo" style="height:${density.logoSize}px; width:${density.logoSize}px; border-radius:50%; border:1.5px solid #1e293b; margin-bottom:2px; object-fit:contain; background:#fff;">
-          <h3 class="receipt-title-church" style="margin:0; font-size:${density.titleSize}px; color:#0f172a; font-weight:800; text-transform:uppercase; line-height:1.15;">ST. GREGORIOS ORTHODOX SYRIAN CHURCH &amp; PILGRIM CENTRE</h3>
-          <p class="receipt-subtitle" style="margin:1px 0; font-size:${density.subtitleSize}px; color:#475569; line-height:1.15;">Government House Road, Nazarbad, Mysuru, Karnataka 570 010 | ESTD : 1954</p>
-          <p class="receipt-doc-title" style="font-weight:bold; font-size:${density.docTitleSize}px; color:#1e293b; margin-top:1px;">${docTitle}</p>
-        </div>
-        <table class="receipt-meta-table" style="width:100%; font-size:${density.metaFontSize}px; margin-bottom:${density.metaMarginBottom}px;">
-          <tr><td><strong>${numLabel}:</strong> #${cleanDocNo || '-'}</td><td style="text-align:right;"><strong>Date:</strong> ${formattedDateStr}</td></tr>
-          <tr><td><strong>Register No:</strong> ${regNo || 'N/A'}</td><td style="text-align:right;"><strong>Member:</strong> <strong>${memberName}</strong></td></tr>
-          ${modeRowHtml}
-        </table>
-        <table class="receipt-items-table" style="width:100%; border-collapse:collapse; font-size:${density.tableFontSize}px; margin-bottom:${density.metaMarginBottom}px;">
-          <thead>
-            <tr style="background:#f8fafc;"><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:center;">#</th><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:left;">Particulars</th><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:right;">Amount</th></tr>
-          </thead>
-          <tbody>
-            ${itemsRowsHtml}
-          </tbody>
-        </table>
-        <div class="receipt-total-bar" style="display:flex; flex-direction:row; justify-content:space-between; align-items:flex-end; background:#f1f5f9; padding:${density.totalBarPadding}; border-radius:4px; margin-top:2px; width:100%; box-sizing:border-box; flex-wrap:nowrap;">
-          <div class="total-words" style="font-size:${density.wordsFontSize}px; font-weight:normal; font-style:italic; color:#475569; max-width:65%; text-align:left; word-wrap:break-word; line-height:1.15;">(${totalWords})</div>
-          <div class="total-amount" style="font-size:${density.totalFontSize}px; font-weight:900; color:#0f172a; text-align:right; white-space:nowrap;">Total: &#x20b9; ${grandTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
-        </div>
-        <div style="flex:1; min-height:4px;"></div>
-        <div class="receipt-sign-block" style="display:flex; justify-content:flex-end; font-size:${density.sigFontSize}px; font-weight:bold; color:#1e293b; margin-top:2px;">
-          <div style="text-align:center; min-width:${density.sigWidth}px;">
-            <img src="${(typeof window !== 'undefined' && window.CHURCH_SIGNATURE_BASE64) ? window.CHURCH_SIGNATURE_BASE64 : 'signature.png'}" class="receipt-signature-img" alt="Signature" style="height:${density.sigHeight}px; max-width:${density.sigWidth}px; object-fit:contain; display:block; margin:0 auto 2px auto;">
-            <div style="border-top:1px solid #1e293b; padding-top:1px;">Vicar / Trustee</div>
-          </div>
-        </div>
-        <div class="receipt-footer-note" style="text-align:center; font-size:${density.footerFontSize}px; color:#475569; border-top:1px dashed #cbd5e1; padding-top:${density.footerPaddingTop}px; margin-top:${density.footerMarginTop}px; font-weight:600; font-style:italic;">
-          ✓ Computer Generated Document &mdash; Digitally Signed &amp; Authenticated
-        </div>
-      </div>
-
+      ${makeCopy("ORIGINAL", "#10b981", "")}
       <!-- DUPLICATE COPY -->
-      <div class="receipt-card ${density.densityClass}" style="border:2px solid #1e293b; border-radius:8px; padding:${density.cardPadding}; background:#fff; position:relative; box-sizing:border-box; display:flex; flex-direction:column; justify-content:space-between; height:182mm; overflow:hidden;">
-        <span style="position:absolute; right:10px; top:10px; background:#f59e0b; color:#fff; font-size:${density.footerFontSize}px; font-weight:bold; padding:2px 7px; border-radius:4px;">COPY</span>
-        <div style="text-align:center; border-bottom:2px solid #1e293b; padding-bottom:${density.headerPaddingBottom}px; margin-bottom:${density.headerMarginBottom}px;">
-          <img src="church_logo.png" alt="Church Logo" class="receipt-church-logo" style="height:${density.logoSize}px; width:${density.logoSize}px; border-radius:50%; border:1.5px solid #1e293b; margin-bottom:2px; object-fit:contain; background:#fff;">
-          <h3 class="receipt-title-church" style="margin:0; font-size:${density.titleSize}px; color:#0f172a; font-weight:800; text-transform:uppercase; line-height:1.15;">ST. GREGORIOS ORTHODOX SYRIAN CHURCH &amp; PILGRIM CENTRE</h3>
-          <p class="receipt-subtitle" style="margin:1px 0; font-size:${density.subtitleSize}px; color:#475569; line-height:1.15;">Government House Road, Nazarbad, Mysuru, Karnataka 570 010 | ESTD : 1954</p>
-          <p class="receipt-doc-title" style="font-weight:bold; font-size:${density.docTitleSize}px; color:#1e293b; margin-top:1px;">${docTitle} (OFFICE COPY)</p>
-        </div>
-        <table class="receipt-meta-table" style="width:100%; font-size:${density.metaFontSize}px; margin-bottom:${density.metaMarginBottom}px;">
-          <tr><td><strong>${numLabel}:</strong> #${cleanDocNo || '-'}</td><td style="text-align:right;"><strong>Date:</strong> ${formattedDateStr}</td></tr>
-          <tr><td><strong>Register No:</strong> ${regNo || 'N/A'}</td><td style="text-align:right;"><strong>Member:</strong> <strong>${memberName}</strong></td></tr>
-          ${modeRowHtml}
-        </table>
-        <table class="receipt-items-table" style="width:100%; border-collapse:collapse; font-size:${density.tableFontSize}px; margin-bottom:${density.metaMarginBottom}px;">
-          <thead>
-            <tr style="background:#f8fafc;"><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:center;">#</th><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:left;">Particulars</th><th style="border:1px solid #cbd5e1; padding:${density.tablePadding}; text-align:right;">Amount</th></tr>
-          </thead>
-          <tbody>
-            ${itemsRowsHtml}
-          </tbody>
-        </table>
-        <div class="receipt-total-bar" style="display:flex; flex-direction:row; justify-content:space-between; align-items:flex-end; background:#f1f5f9; padding:${density.totalBarPadding}; border-radius:4px; margin-top:2px; width:100%; box-sizing:border-box; flex-wrap:nowrap;">
-          <div class="total-words" style="font-size:${density.wordsFontSize}px; font-weight:normal; font-style:italic; color:#475569; max-width:65%; text-align:left; word-wrap:break-word; line-height:1.15;">(${totalWords})</div>
-          <div class="total-amount" style="font-size:${density.totalFontSize}px; font-weight:900; color:#0f172a; text-align:right; white-space:nowrap;">Total: &#x20b9; ${grandTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
-        </div>
-        <div style="flex:1; min-height:4px;"></div>
-        <div class="receipt-sign-block" style="display:flex; justify-content:flex-end; font-size:${density.sigFontSize}px; font-weight:bold; color:#1e293b; margin-top:2px;">
-          <div style="text-align:center; min-width:${density.sigWidth}px;">
-            <img src="${(typeof window !== 'undefined' && window.CHURCH_SIGNATURE_BASE64) ? window.CHURCH_SIGNATURE_BASE64 : 'signature.png'}" class="receipt-signature-img" alt="Signature" style="height:${density.sigHeight}px; max-width:${density.sigWidth}px; object-fit:contain; display:block; margin:0 auto 2px auto;">
-            <div style="border-top:1px solid #1e293b; padding-top:1px;">Vicar / Trustee</div>
-          </div>
-        </div>
-        <div class="receipt-footer-note" style="text-align:center; font-size:${density.footerFontSize}px; color:#475569; border-top:1px dashed #cbd5e1; padding-top:${density.footerPaddingTop}px; margin-top:${density.footerMarginTop}px; font-weight:600; font-style:italic;">
-          ✓ Computer Generated Document &mdash; Digitally Signed &amp; Authenticated
-        </div>
-      </div>
+      ${makeCopy("COPY", "#f59e0b", " (OFFICE COPY)")}
     </div>
   `;
+}
 
+// Always rebuilds directly from Cash Book (Single Source of Truth) to prevent stale mobile/browser localStorage reprints
+function reprintTxnDocument(type, docNo, index) {
+  const isReceipt = type === "RECEIPT";
+  const prefix = isReceipt ? "Receipt" : "Voucher";
+  const cleanDocNo = String(docNo || "").replace(/#/g, "").trim();
+  const pdfTitle = getCleanPrintTitle(cleanDocNo ? `${prefix}_${cleanDocNo}` : `${prefix}_Document`);
+  const modalArea = document.getElementById("receiptModalArea");
+
+  if (modalArea) {
+    modalArea.dataset.prefix = prefix;
+    modalArea.dataset.docno = cleanDocNo;
+    modalArea.dataset.rangeTitle = "";
+  }
+
+  let matchingRows = [];
+  if (cleanDocNo) {
+    matchingRows = (state.cashbook || []).filter(r => {
+      const rDocNo = String(getColVal(r, isReceipt ? "B" : "L") || "").replace(/#/g, "").trim();
+      return rDocNo === cleanDocNo;
+    });
+  }
+  if (!matchingRows.length && index !== undefined && state.cashbook && state.cashbook[index]) {
+    const fallbackRow = state.cashbook[index];
+    const hasSide = isReceipt
+      ? ((parseFloat(String(getColVal(fallbackRow, "H")).replace(/,/g, '')) || 0) > 0 || (parseFloat(String(getColVal(fallbackRow, "I")).replace(/,/g, '')) || 0) > 0)
+      : ((parseFloat(String(getColVal(fallbackRow, "P")).replace(/,/g, '')) || 0) > 0 || (parseFloat(String(getColVal(fallbackRow, "Q")).replace(/,/g, '')) || 0) > 0);
+    if (hasSide) matchingRows = [fallbackRow];
+  }
+
+  if (!matchingRows.length) {
+    alert("Transaction details not found in Cash Book!");
+    return;
+  }
+
+  const cardHtml = buildDualReceiptCardHtml(type, cleanDocNo, matchingRows);
   if (modalArea) modalArea.innerHTML = cardHtml;
-  document.getElementById("receiptModal").classList.add("active");
+  const rModal = document.getElementById("receiptModal");
+  if (rModal) rModal.classList.add("active");
   const printBtn = document.getElementById("btnPrint");
   if (printBtn) printBtn.disabled = false;
   document.title = pdfTitle;
 }
+
+function getTxnRangeGroups(type, fromNum, toNum) {
+  const isReceipt = type === "RECEIPT";
+  const docCol = isReceipt ? "B" : "L";
+  const groupsMap = new Map();
+
+  (state.cashbook || []).forEach(r => {
+    const rawDoc = String(getColVal(r, docCol) || "").replace(/#/g, "").trim();
+    if (!rawDoc) return;
+    // Skip internal contra mirrors (e.g. Vr405) when collecting Receipt ranges
+    if (isReceipt && /^vr/i.test(rawDoc)) return;
+    if (!/^\d+$/.test(rawDoc)) return;
+    const num = parseInt(rawDoc, 10);
+    if (isNaN(num) || num < fromNum || num > toNum) return;
+
+    const amtCash = parseFloat(String(getColVal(r, isReceipt ? "H" : "P")).replace(/,/g, '')) || 0;
+    const amtBank = parseFloat(String(getColVal(r, isReceipt ? "I" : "Q")).replace(/,/g, '')) || 0;
+    if (amtCash <= 0 && amtBank <= 0) return;
+
+    if (!groupsMap.has(num)) {
+      groupsMap.set(num, { docNo: String(num), docNum: num, rows: [] });
+    }
+    groupsMap.get(num).rows.push(r);
+  });
+
+  return Array.from(groupsMap.values()).sort((a, b) => a.docNum - b.docNum);
+}
+
+window.printDocRange = function () {
+  const type = document.getElementById("rangeDocType")?.value || "RECEIPT";
+  const fromVal = parseInt(document.getElementById("rangeDocFrom")?.value, 10);
+  const toVal = parseInt(document.getElementById("rangeDocTo")?.value, 10);
+  if (isNaN(fromVal) || isNaN(toVal) || fromVal <= 0 || toVal < fromVal) {
+    alert("Please enter a valid numeric range (e.g. From: 4100, To: 4110).");
+    return;
+  }
+
+  const groups = getTxnRangeGroups(type, fromVal, toVal);
+  if (groups.length === 0) {
+    alert(`No ${type === "RECEIPT" ? "Receipts" : "Payment Vouchers"} found between #${fromVal} and #${toVal}.`);
+    return;
+  }
+  if (groups.length > 50 && !confirm(`Found ${groups.length} documents (${groups.length * 2} A5 pages). Preparing all in one print preview may be slow on mobile. Continue?`)) {
+    return;
+  }
+
+  const prefix = type === "RECEIPT" ? "Receipts" : "Vouchers";
+  const rangeTitle = getCleanPrintTitle(`${prefix}_${fromVal}_to_${toVal}`);
+  const combinedHtml = groups.map(g => buildDualReceiptCardHtml(type, g.docNo, g.rows)).join("\n");
+
+  const modalArea = document.getElementById("receiptModalArea");
+  if (modalArea) {
+    modalArea.dataset.prefix = prefix;
+    modalArea.dataset.docno = "";
+    modalArea.dataset.rangeTitle = rangeTitle;
+    modalArea.innerHTML = combinedHtml;
+  }
+  const rModal = document.getElementById("receiptModal");
+  if (rModal) rModal.classList.add("active");
+  const printBtn = document.getElementById("btnPrint");
+  if (printBtn) printBtn.disabled = false;
+  document.title = rangeTitle;
+  if (typeof showToast === "function") {
+    showToast(`✅ Prepared ${groups.length} ${prefix.toLowerCase()} (${groups.length * 2} pages) for printing.`, "success");
+  }
+};
+
+window.downloadDocRangeZip = async function () {
+  const type = document.getElementById("rangeDocType")?.value || "RECEIPT";
+  const fromVal = parseInt(document.getElementById("rangeDocFrom")?.value, 10);
+  const toVal = parseInt(document.getElementById("rangeDocTo")?.value, 10);
+  if (isNaN(fromVal) || isNaN(toVal) || fromVal <= 0 || toVal < fromVal) {
+    alert("Please enter a valid numeric range (e.g. From: 4100, To: 4110).");
+    return;
+  }
+  if (typeof JSZip === "undefined" || typeof html2pdf === "undefined") {
+    alert("PDF/ZIP libraries are still loading or unavailable.");
+    return;
+  }
+
+  const groups = getTxnRangeGroups(type, fromVal, toVal);
+  if (groups.length === 0) {
+    alert(`No ${type === "RECEIPT" ? "Receipts" : "Payment Vouchers"} found between #${fromVal} and #${toVal}.`);
+    return;
+  }
+
+  const btn = document.getElementById("btnRangeZip");
+  const origText = btn ? btn.textContent : "";
+  if (btn) btn.disabled = true;
+
+  const isReceipt = type === "RECEIPT";
+  const filePrefix = isReceipt ? "Receipt" : "Voucher";
+  const zipName = getCleanPrintTitle(`${filePrefix}s_${fromVal}_to_${toVal}`) + ".zip";
+
+  try {
+    const zip = new JSZip();
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (btn) btn.textContent = `⏳ ${i + 1}/${groups.length}...`;
+
+      const cardHtml = buildDualReceiptCardHtml(type, g.docNo, g.rows);
+      const wrappedHtml = `<div style="width:148mm; background:#ffffff; margin:0; padding:0; box-sizing:border-box;">
+        <style>
+          .dual-receipt-container { display:block; width:100%; margin:0; padding:0; background:#fff; box-sizing:border-box; }
+          .receipt-card { display:flex !important; flex-direction:column !important; justify-content:space-between !important;
+            width:136mm !important; max-width:136mm !important; height:182mm !important; max-height:182mm !important;
+            margin:6mm auto !important; padding:4mm 6mm !important; box-sizing:border-box !important;
+            border:2px solid #0f172a !important; border-radius:8px !important; background:#ffffff !important; overflow:hidden !important; }
+          .receipt-card:first-child { page-break-after:always !important; break-after:page !important; }
+          .receipt-card:last-child { page-break-after:avoid !important; break-after:avoid !important; }
+        <\/style>
+        ${cardHtml}
+      </div>`;
+
+      const opt = {
+        margin: 0,
+        filename: `${filePrefix}_${g.docNo}.pdf`,
+        image: { type: 'jpeg', quality: 0.96 },
+        html2canvas: { scale: 2, useCORS: true, allowTaint: true, logging: false, backgroundColor: '#ffffff', scrollX: 0, scrollY: 0 },
+        jsPDF: { unit: 'mm', format: 'a5', orientation: 'portrait' },
+        pagebreak: { mode: ['css', 'legacy'] }
+      };
+      const pdfBuf = await html2pdf().set(opt).from(wrappedHtml).outputPdf('arraybuffer');
+      zip.file(`${filePrefix}_${g.docNo}.pdf`, pdfBuf);
+    }
+
+    if (window.AndroidBridge && typeof window.AndroidBridge.shareBase64File === "function") {
+      const b64 = await zip.generateAsync({ type: 'base64' });
+      window.AndroidBridge.shareBase64File(b64, zipName);
+    } else {
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = zipName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+    if (typeof showToast === "function") {
+      showToast(`✅ Downloaded ${zipName} (${groups.length} PDFs)`, "success");
+    }
+  } catch (err) {
+    console.error("Range ZIP error:", err);
+    alert("Error generating range ZIP: " + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+};
 
 function openEditAccountHeadModal(code) {
   if (!code) return;
